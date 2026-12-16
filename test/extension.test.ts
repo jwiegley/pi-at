@@ -239,6 +239,56 @@ test("sends a clock-time prompt at the next occurrence of that time", async () =
   assert.deepEqual(runtime.sends.map(({ content }) => content), ["continue", "morning review"]);
 });
 
+test("calendar jobs persist only resolved instants and keep their dates across midnight and reload", async () => {
+  const { clock, entries, runtime, ui } = await start();
+  await runtime.run("tomorrow at noon /at 30m check the build", ui);
+  await runtime.run("2026-10-29 9am cancel me", ui);
+  await runtime.run("Fri 4:30pm prepare the weekly summary", ui);
+  assert.equal(ui.messages[0], "Scheduled #1 for tomorrow 12:00pm (in 23h): /at 30m check the build");
+  assert.equal(ui.status, "◷ at tomorrow 9:00am +2");
+  await runtime.run("list", ui);
+  assert.equal(ui.messages.at(-1), [
+    "Scheduled prompts:",
+    "#2  tomorrow 9:00am (in 20h)  cancel me",
+    "#1  tomorrow 12:00pm (in 23h)  /at 30m check the build",
+    "#3  Fri Oct 30 4:30pm (in 2d 3h 30m)  prepare the weekly summary",
+  ].join("\n"));
+  await runtime.run("cancel 2", ui);
+  assert.equal(entries.at(-1)?.customType, RECORD_TYPE);
+  assert.deepEqual(entries.at(-1)?.data, {
+    version: 1, sessionId: "session-1", nextId: 4,
+    jobs: [
+      { id: 1, dueAt: START + 23 * HOUR, prompt: "/at 30m check the build" },
+      { id: 3, dueAt: Date.parse("2026-10-30T16:30-07:00"), prompt: "prepare the weekly summary" },
+    ],
+  });
+  clock.advance(12 * HOUR);
+  const next = await restart(clock, entries, { runtime, ui }, "reload");
+  assert.equal(next.ui.status, "◷ at 12:00pm +1");
+  clock.advance(11 * HOUR - 1);
+  assert.deepEqual(next.runtime.sends, []);
+  clock.advance(1);
+  assert.deepEqual(next.runtime.sends, [{ content: "/at 30m check the build", options: SEND_OPTIONS }]);
+  await next.runtime.emit("session_shutdown", { reason: "quit" }, next.ui);
+  clock.sleep(29 * HOUR);
+  const resumed = createRuntime(clock, entries);
+  const back = createUi(entries);
+  await resumed.emit("session_start", { reason: "startup" }, back);
+  assert.equal(back.editorText, "prepare the weekly summary");
+  assert.equal(back.status, undefined);
+  assert.deepEqual(resumed.sends, []);
+});
+
+test("invalid dates, elapsed times and forbidden calendar prompts leave no job behind", async () => {
+  const { entries, runtime, ui } = await start();
+  for (const args of ["today 9am go", "noon 2026-02-29 go", "Fri noon /compact", "midnight tomorrow !cmd"]) {
+    await runtime.run(args, ui);
+    assert.equal(ui.notifications.at(-1)?.type, "error", args);
+  }
+  assert.deepEqual(entries, []);
+  assert.equal(ui.status, undefined);
+});
+
 test("reports invalid or undeliverable input without scheduling anything", async () => {
   const { clock, entries, runtime, ui } = await start();
   for (const args of ["4:35 go", "soon go", "1h", "1h /compact", "1h !make test"]) await runtime.run(args, ui);
@@ -388,6 +438,13 @@ test("cancels prompts by id, by several ids, or all at once", async () => {
 test("completes subcommands and pending prompt ids", async () => {
   const { runtime, ui } = await start();
   assert.equal(runtime.completions("4h"), null);
+  assert.deepEqual(runtime.completions("ToM"), [
+    { value: "tomorrow ", label: "tomorrow", description: "Follow with a local clock time" },
+  ]);
+  assert.deepEqual(runtime.completions("Fri"), [
+    { value: "friday ", label: "friday", description: "Follow with a local clock time" },
+  ]);
+  assert.equal(runtime.completions("noon\nFri"), null);
   await runtime.run("1h first prompt", ui);
   await runtime.run("2h second", ui);
   assert.deepEqual(runtime.completions("c"), [

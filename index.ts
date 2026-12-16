@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { formatDuration, formatWhen, preview } from "./src/format.ts";
-import { AtInputError, USAGE, assertDeliverable, parseAtRequest, resolveDueAt } from "./src/parse.ts";
+import { AtInputError, DAY_NAMES, USAGE, assertDeliverable, parseAtRequest, resolveDueAt } from "./src/parse.ts";
 import { RECORD_TYPE, parseAtRecord, type AtJob, type AtRecord } from "./src/record.ts";
 
 export const STATUS_KEY = "pi-at";
@@ -256,6 +256,7 @@ export function createPiAt(options: PiAtOptions = {}): (pi: ExtensionAPI) => voi
         items = [
           ...(s.jobs.size > 0 ? [{ value: "cancel ", label: "cancel", description: "Cancel scheduled prompts" }] : []),
           { value: "list", label: "list", description: "List scheduled prompts" },
+          ...DAY_NAMES.map((label) => ({ value: `${label} `, label, description: "Follow with a local clock time" })),
         ].filter(({ label }) => label.startsWith(typed));
       } else if (/^cancel\s/.test(typed)) {
         const now = clock.now();
@@ -275,7 +276,7 @@ export function createPiAt(options: PiAtOptions = {}): (pi: ExtensionAPI) => voi
     };
 
     pi.registerCommand("at", {
-      description: "Send a prompt later: /at 4h <prompt>, /at 4:35pm <prompt>; /at lists, /at cancel <id|all>",
+      description: "Schedule a prompt: /at 4h, 4:35pm, tomorrow noon, Fri 9am or YYYY-MM-DD 9am <prompt>; /at lists, /at cancel <id|all>",
       getArgumentCompletions: (prefix) => (session === undefined ? null : completions(session, prefix)),
       handler: async (args, ctx) => {
         if (ctx.mode === "print" || ctx.mode === "json") {

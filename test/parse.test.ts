@@ -93,6 +93,15 @@ test("parses 12-hour, 24-hour, and named clock times", () => {
       { when: { kind: "clock", hour, minute, second }, prompt: "go" },
       spec,
     );
+    for (const qualified of [`${spec} TOMORROW`, `Tomorrow ${spec}`, `tomorrow AT ${spec}`]) {
+      const { when, prompt } = parseAtRequest(`${qualified} /goal-resume`);
+      assert.equal(prompt, "/goal-resume", qualified);
+      assert.equal(
+        resolveDueAt(when, new Date(2026, 11, 31, 9).getTime()),
+        new Date(2027, 0, 1, hour, minute, second).getTime(),
+        qualified,
+      );
+    }
   }
 });
 
@@ -180,6 +189,89 @@ test("resolves a clock time to its next local occurrence", () => {
       `${nowText} -> ${expected}`,
     );
   }
+});
+
+function due(spec: string, now: string): number {
+  const { when, prompt } = parseAtRequest(`${spec} review the build`);
+  assert.equal(prompt, "review the build");
+  return resolveDueAt(when, Date.parse(now));
+}
+
+test("explicit days require a future instant instead of falling through to the next day", () => {
+  const date = "2027-01-15";
+  for (const spec of ["9am today", "ToDay 9am", "today at 9 am", `${date} 9am`, `9am ${date}`, `${date} at 09:00`]) {
+    assert.equal(due(spec, `${date}T08:59:59.999`), Date.parse(`${date}T09:00`), spec);
+    for (const now of [`${date}T09:00`, `${date}T09:00:00.001`]) {
+      assert.throws(() => due(spec, now), /choose a later day or clock time/, spec);
+    }
+  }
+  assert.throws(() => due("2027-01-14 noon", `${date}T08:00`), /not in the future/);
+  assert.equal(due("2027-01-15 at noon", "2026-12-31T13:00"), Date.parse(`${date}T12:00`));
+  assert.equal(due("midnight tomorrow", "2028-02-29T22:00"), Date.parse("2028-03-01T00:00"));
+  assert.equal(due("tomorrow noon", "2028-02-28T09:00"), Date.parse("2028-02-29T12:00"));
+  for (const year of [2000, 2028]) {
+    assert.equal(due(`${year}-02-29 noon`, `${year}-01-01T09:00`), Date.parse(`${year}-02-29T12:00`));
+  }
+});
+
+test("weekdays select the next strictly future local occurrence", () => {
+  const start = "2027-01-03T09:00"; // Sunday
+  for (const [i, name] of ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].entries()) {
+    const short = name.slice(0, 3).toUpperCase();
+    for (const spec of [`${name} at 4:30pm`, `4:30 pm ${name}`, `${short} 4:30pm`, `16:30 ${short}`]) {
+      assert.equal(due(spec, start), new Date(2027, 0, 3 + i, 16, 30).getTime(), spec);
+    }
+  }
+  assert.equal(due("Monday 9am", "2027-01-04T08:59"), Date.parse("2027-01-04T09:00"));
+  for (const now of ["2027-01-04T09:00", "2027-01-04T09:01", "2027-01-09T12:00"]) {
+    assert.equal(due("9am Monday", now), Date.parse("2027-01-11T09:00"));
+  }
+});
+
+test("calendar days preserve local time across both DST changes, including gaps and folds", () => {
+  for (const [now, date, noon, clock, resolved] of [
+    ["2026-03-07T12:00", "2026-03-08", "12:00-07:00", "2:30am", "03:30-07:00"],
+    ["2026-10-31T12:00", "2026-11-01", "12:00-08:00", "1:30am", "01:30-07:00"],
+  ] as const) {
+    for (const day of ["tomorrow", "Sun", date]) {
+      assert.equal(due(`noon ${day}`, now), Date.parse(`${date}T${noon}`));
+      assert.equal(due(`${day} ${clock}`, now), Date.parse(`${date}T${resolved}`));
+    }
+  }
+  assert.throws(() => due("today 1:30am", "2026-11-01T01:15-08:00"), /not in the future/);
+  assert.equal(due("Sunday noon", "2026-03-01T13:00"), Date.parse("2026-03-08T12:00-07:00"));
+});
+
+test("only complete day tokens adjacent to an unqualified clock on line one qualify it", () => {
+  const prompt = "/goal-resume   continue\twith tests!\n  Fri 4:30 pm, really?";
+  for (const spec of ["tomorrow 9 am", "9 am tomorrow", "Fri at 16:35", "2027-01-15 midnight"]) {
+    assert.equal(parseAtRequest(`  ${spec}   ${prompt}  `).prompt, prompt);
+  }
+  for (const literal of ["today, go", "tomorrow's build", "Fridays", "Mon.", "2027-01-15: go", "review tomorrow"]) {
+    assert.equal(parseAtRequest(`noon ${literal}`).prompt, literal);
+  }
+  for (const literal of ["today", "tomorrow", "Friday", "2027-01-15"]) {
+    for (const prefix of ["noon\n", "noon\r", "noon\u2028", "9 am\r\n  ", "1h ", "tomorrow noon ", "9am Fri "]) {
+      assert.equal(parseAtRequest(`${prefix}${literal} go`).prompt, `${literal} go`);
+    }
+  }
+});
+
+test("diagnoses invalid dates, missing clocks and missing prompts", () => {
+  for (const date of ["2027-02-29", "2100-02-29", "2027-04-31", "2027-00-15", "2027-13-01", "2027-01-00", "2027-1-2"]) {
+    for (const args of [`${date} noon go`, `9am ${date} go`]) {
+      assert.throws(() => parseAtRequest(args), /Invalid date .*YYYY-MM-DD/, args);
+    }
+  }
+  for (const args of ["today", "Fri at", "tomorrow\n9am go", "Friday 30m go", "2027-01-15 at soon go"]) {
+    assert.throws(() => parseAtRequest(args), /add a clock time/, args);
+  }
+  for (const args of ["tomorrow at noon", "noon tomorrow", "9 pm Fri", "2027-01-15 9am"]) {
+    assert.throws(() => parseAtRequest(args), /Missing prompt after/, args);
+  }
+  assert.throws(() => parseAtRequest("Monday 25:00 go"), /Invalid time/);
+  assert.throws(() => parseAtRequest("Fri at 4:30 go"), /Ambiguous time/);
+  assert.throws(() => parseAtRequest("next Friday noon go"), /Unrecognized time/);
 });
 
 test("rejects delays beyond the representable date range", () => {

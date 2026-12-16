@@ -1,7 +1,7 @@
 {
   "name": "pi-at",
   "version": "0.1.0",
-  "description": "Pi extension that sends a prompt after a delay or at a clock time: /at 4h <prompt> or /at 4:35pm <prompt>",
+  "description": "Schedule Pi prompts after a delay or at a local clock time, optionally on a specific day, weekday or ISO date",
   "private": true,
   "license": "UNLICENSED",
   "type": "module",

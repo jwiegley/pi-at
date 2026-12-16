@@ -34,7 +34,7 @@ export type TestHost = {
 /** A real Pi session on the faux provider: no network or paid model calls. */
 export async function createTestHost(
   extensionFactories: InlineExtension[] = [],
-  options: { extensionPaths?: string[]; prompts?: Record<string, string> } = {},
+  options: { extensionPaths?: string[]; prompts?: Record<string, string>; skills?: Record<string, string> } = {},
 ): Promise<TestHost> {
   const root = mkdtempSync(join(tmpdir(), "pi-at-test-"));
   const agentDir = join(root, "agent");
@@ -42,6 +42,13 @@ export async function createTestHost(
     const directory = join(agentDir, "prompts");
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, name), content);
+  }
+  const additionalSkillPaths: string[] = [];
+  for (const [name, body] of Object.entries(options.skills ?? {})) {
+    const directory = join(agentDir, "skills", name);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), `---\nname: ${name}\ndescription: Test skill\n---\n${body}\n`);
+    additionalSkillPaths.push(directory);
   }
   const settingsManager = SettingsManager.inMemory();
   const faux = fauxProvider();
@@ -63,6 +70,7 @@ export async function createTestHost(
         options.extensionPaths ?? [fileURLToPath(new URL("../../index.ts", import.meta.url))],
       extensionFactories,
       noSkills: true,
+      additionalSkillPaths,
       noPromptTemplates: options.prompts === undefined,
       noThemes: true,
       noContextFiles: true,

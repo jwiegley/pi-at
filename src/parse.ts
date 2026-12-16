@@ -6,9 +6,9 @@ export class AtInputError extends Error {
   }
 }
 
-export type When =
-  | { kind: "delay"; ms: number }
-  | { kind: "clock"; hour: number; minute: number; second: number };
+type CalendarDay = "today" | "tomorrow" | { weekday: number } | { year: number; month: number; day: number };
+type Clock = { kind: "clock"; hour: number; minute: number; second: number; day?: CalendarDay };
+export type When = { kind: "delay"; ms: number } | Clock;
 
 export type AtRequest = { when: When; prompt: string };
 
@@ -16,6 +16,10 @@ export const USAGE = [
   "Usage: /at <time> <prompt>",
   "  /at 4h <prompt>        send after a delay: 90s, 30m, 1h30m, 1.5h, 2d",
   "  /at 4:35pm <prompt>    send at the next 4:35pm (also 16:35, noon, midnight)",
+  "  /at tomorrow at noon <prompt>    today or tomorrow, also /at noon tomorrow <prompt>",
+  "  /at 2027-01-15 9am <prompt>      a future local date and time (YYYY-MM-DD)",
+  "  /at Fri 4:30pm <prompt>          next occurrence, including today if still ahead",
+  "  Start the prompt on a new line for a literal day name after a clock time.",
   "  /at                    list scheduled prompts",
   "  /at cancel <id|all>    cancel scheduled prompts",
 ].join("\n");
@@ -47,6 +51,24 @@ const NAMED_TIMES = new Map([
   ["midnight", 0],
 ]);
 
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+export const DAY_NAMES = ["today", "tomorrow", ...WEEKDAYS];
+
+function calendarDay(token: string): CalendarDay | undefined {
+  const name = token.toLowerCase();
+  if (name === "today" || name === "tomorrow") return name;
+  const weekday = WEEKDAYS.findIndex((day) => name === day || name === day.slice(0, 3));
+  if (weekday !== -1) return { weekday };
+
+  if (!/^\d{4}-\d+-\d+$/.test(token)) return undefined;
+  // Validate independently of the local zone. Date silently normalizes February 30, for instance.
+  const date = new Date(`${token}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== token) {
+    throw new AtInputError(`Invalid date "${token}": use a real calendar date in YYYY-MM-DD form`);
+  }
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth(), day: date.getUTCDate() };
+}
+
 type Token = { value: string; start: number; end: number };
 type DelayPart = { ms: number; unit: number };
 
@@ -60,7 +82,7 @@ function tokenAt(text: string, from: number): Token | undefined {
 /** The token after `from`, unless a line break comes first: later lines belong to the prompt. */
 function nextOnLine(text: string, from: number): Token | undefined {
   const token = tokenAt(text, from);
-  return token === undefined || text.slice(from, token.start).includes("\n") ? undefined : token;
+  return token === undefined || /[\r\n\u2028\u2029]/.test(text.slice(from, token.start)) ? undefined : token;
 }
 
 function unitMs(unit: string): number {
@@ -118,7 +140,7 @@ function bareNumberError(text: string): AtInputError {
   return new AtInputError(`"${text}" needs a unit: for example ${text}m or ${text}h`);
 }
 
-function clockTime(spec: string, hourText: string, minuteText = "00", secondText = "00", meridiem?: string): When {
+function clockTime(spec: string, hourText: string, minuteText = "00", secondText = "00", meridiem?: string): Clock {
   const hour = Number(hourText);
   const minute = Number(minuteText);
   const second = Number(secondText);
@@ -139,62 +161,89 @@ function clockTime(spec: string, hourText: string, minuteText = "00", secondText
   return { kind: "clock", hour: (hour % 12) + (pm ? 12 : 0), minute, second };
 }
 
-/**
- * Split `/at` arguments into a time and the prompt. The time is a delay made of one or more
- * `<number><unit>` parts (`4h`, `1h30m`, `1h 30m`, `90 minutes`) or a clock time (`4:35pm`,
- * `4:35 pm`, `16:35`, `noon`), all on the first line. Everything after it is the prompt, kept
- * verbatim apart from the surrounding whitespace.
- */
+function readClock(text: string, time: Token | undefined): { when: Clock; last: Token } | undefined {
+  if (time === undefined) return undefined;
+  const named = NAMED_TIMES.get(time.value.toLowerCase());
+  if (named !== undefined) return { when: { kind: "clock", hour: named, minute: 0, second: 0 }, last: time };
+
+  const clock = CLOCK_TOKEN.exec(time.value);
+  if (clock === null) return undefined;
+  const [, hour, minute, second, attached] = clock;
+  const next = attached === undefined ? nextOnLine(text, time.end) : undefined;
+  if (next !== undefined && MERIDIEM_TOKEN.test(next.value)) {
+    const spec = `${time.value} ${next.value}`;
+    return { when: clockTime(spec, hour!, minute, second, next.value), last: next };
+  }
+  if (minute === undefined && attached === undefined) return undefined;
+  return { when: clockTime(time.value, hour!, minute, second, attached), last: time };
+}
+
+function readSchedule(text: string, first: Token): { when: When; last: Token } {
+  if (DELAY_TOKEN.test(first.value)) return readDelay(text, delayParts(first.value), first);
+  const second = nextOnLine(text, first.end);
+  if (NUMBER_TOKEN.test(first.value) && second !== undefined && UNIT_TOKEN.test(second.value)) {
+    return readDelay(text, [delayPart(first.value, second.value)], second);
+  }
+
+  const day = calendarDay(first.value);
+  if (day !== undefined) {
+    const time = second?.value.toLowerCase() === "at" ? nextOnLine(text, second.end) : second;
+    const clock = readClock(text, time);
+    if (clock === undefined) {
+      throw new AtInputError(
+        `Unrecognized time "${first.value}" without a valid clock: add a clock time, e.g. /at ${first.value} noon <prompt>`,
+      );
+    }
+    return { when: { ...clock.when, day }, last: clock.last };
+  }
+
+  const clock = readClock(text, first);
+  if (clock === undefined) {
+    if (NUMBER_TOKEN.test(first.value)) throw bareNumberError(first.value);
+    throw new AtInputError(`Unrecognized time "${first.value}"\n${USAGE}`);
+  }
+  const suffix = nextOnLine(text, clock.last.end);
+  if (suffix === undefined) return clock;
+  const trailingDay = calendarDay(suffix.value);
+  return trailingDay === undefined ? clock : { when: { ...clock.when, day: trailingDay }, last: suffix };
+}
+
+/** Read a delay or optionally day-qualified clock on line one. Leave the rest of the prompt intact. */
 export function parseAtRequest(args: string): AtRequest {
   const first = tokenAt(args, 0);
   if (first === undefined) throw new AtInputError(USAGE);
-
-  let when: When;
-  let last = first;
-  const second = nextOnLine(args, first.end);
-  if (NUMBER_TOKEN.test(first.value)) {
-    if (second !== undefined && UNIT_TOKEN.test(second.value)) {
-      ({ when, last } = readDelay(args, [delayPart(first.value, second.value)], second));
-    } else if (second !== undefined && MERIDIEM_TOKEN.test(second.value) && /^\d{1,2}$/.test(first.value)) {
-      when = clockTime(`${first.value} ${second.value}`, first.value, undefined, undefined, second.value);
-      last = second;
-    } else {
-      throw bareNumberError(first.value);
-    }
-  } else if (DELAY_TOKEN.test(first.value)) {
-    ({ when, last } = readDelay(args, delayParts(first.value), first));
-  } else {
-    const clock = CLOCK_TOKEN.exec(first.value);
-    const named = NAMED_TIMES.get(first.value.toLowerCase());
-    if (clock !== null) {
-      const [, hourText, minuteText, secondText, attached] = clock;
-      const separate = attached === undefined && second !== undefined && MERIDIEM_TOKEN.test(second.value);
-      if (separate) last = second;
-      const spec = separate ? `${first.value} ${second.value}` : first.value;
-      when = clockTime(spec, hourText!, minuteText, secondText, separate ? second.value : attached);
-    } else if (named !== undefined) {
-      when = { kind: "clock", hour: named, minute: 0, second: 0 };
-    } else {
-      throw new AtInputError(`Unrecognized time "${first.value}"\n${USAGE}`);
-    }
-  }
-
+  const { when, last } = readSchedule(args, first);
   const prompt = args.slice(last.end).trim();
   if (prompt.length === 0) throw new AtInputError(`Missing prompt after "${args.slice(first.start, last.end)}"\n${USAGE}`);
   return { when, prompt };
 }
 
-/** The instant a request is due: after the delay, or at the next local occurrence of the clock time. */
+/** Resolve a calendar day once, in the process's local zone. */
 export function resolveDueAt(when: When, now: number): number {
   let dueAt: number;
   if (when.kind === "delay") {
     dueAt = now + when.ms;
   } else {
     const target = new Date(now);
+    const { day } = when;
+    let rollover = day === undefined ? 1 : 0;
+    if (day === "tomorrow") {
+      target.setDate(target.getDate() + 1);
+    } else if (typeof day === "object") {
+      if ("weekday" in day) {
+        rollover = 7;
+        target.setDate(target.getDate() + (day.weekday - target.getDay() + 7) % 7);
+      } else {
+        target.setFullYear(day.year, day.month, day.day);
+      }
+    }
+    // Local Date setters advance by the gap for skipped times and choose the earlier repeated time.
     target.setHours(when.hour, when.minute, when.second, 0);
     if (target.getTime() <= now) {
-      // Re-applying the time of day keeps the wall-clock time across a DST change.
-      target.setDate(target.getDate() + 1);
+      if (rollover === 0) {
+        throw new AtInputError("That date and time are not in the future; choose a later day or clock time");
+      }
+      target.setDate(target.getDate() + rollover);
       target.setHours(when.hour, when.minute, when.second, 0);
     }
     dueAt = target.getTime();

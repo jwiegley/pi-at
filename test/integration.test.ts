@@ -3,7 +3,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { fauxAssistantMessage, type Message } from "@earendil-works/pi-ai";
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext, InlineExtension } from "@earendil-works/pi-coding-agent";
 import { createPiAt, DISPATCH_GRACE_MS, STATUS_KEY } from "../index.ts";
 import { RECORD_TYPE } from "../src/record.ts";
 import { FakeClock } from "./support/clock.ts";
@@ -71,11 +71,16 @@ async function waitFor(condition: () => boolean, label: string): Promise<void> {
   }
 }
 
-async function startHost(prompts?: Record<string, string>) {
+async function startHost(options: {
+  prompts?: Record<string, string>;
+  skills?: Record<string, string>;
+  extensions?: InlineExtension[];
+} = {}) {
   const clock = new FakeClock(START);
-  const host = await createTestHost([{ name: "pi-at", factory: createPiAt({ clock }) }], {
+  const { extensions = [], ...resources } = options;
+  const host = await createTestHost([{ name: "pi-at", factory: createPiAt({ clock }) }, ...extensions], {
     extensionPaths: [],
-    ...(prompts === undefined ? {} : { prompts }),
+    ...resources,
   });
   const ui = recordingUi();
   const errors: string[] = [];
@@ -146,7 +151,7 @@ test("scheduled prompts survive a real /reload on upstream Pi's active branch", 
 });
 
 test("scheduled templates and extension commands run as if typed", async () => {
-  const { clock, host, ui } = await startHost({ "review.md": "Review $@ for regressions." });
+  const { clock, host, ui } = await startHost({ prompts: { "review.md": "Review $@ for regressions." } });
   const asked = recordPrompts(host, 2);
   try {
     await host.session.prompt("/at 1h /review the parser");
@@ -170,6 +175,116 @@ test("scheduled templates and extension commands run as if typed", async () => {
     await waitFor(() => asked.length === 2, "the nested prompt");
     await host.session.waitForIdle();
     assert.deepEqual(asked, ["Review the parser for regressions.", "nested follow-up"]);
+  } finally {
+    host.cleanup();
+  }
+});
+
+async function commandHost() {
+  const calls: string[] = [];
+  const runtime = await startHost({
+    extensions: [{
+      name: "test-goals",
+      factory(pi) {
+        pi.registerCommand("goal-resume", {
+          handler: async (args) => {
+            calls.push(args);
+            if (args === "denied") throw new Error("Not authorized by test command");
+          },
+        });
+      },
+    }],
+  });
+  return { ...runtime, calls };
+}
+
+test("native calendar commands survive midnight and reload, wait out a real run and fire only once", async () => {
+  const { host, clock, calls, ui, errors } = await commandHost();
+  try {
+    await host.session.prompt("/at tomorrow 9am /goal-resume continue with the tests");
+    await host.session.prompt("/at 12pm tomorrow /goal-resume");
+    await host.session.prompt("/at tomorrow 10am /goal-resume cancelled");
+    await host.session.prompt("/at cancel 3");
+    clock.advance(12 * HOUR);
+    await host.session.reload();
+    assert.equal(ui.messages.at(-1), "Restored 2 scheduled prompts; next at 9:00am");
+
+    clock.advance(8 * HOUR - 1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    assert.equal(host.faux.state.callCount, 0);
+    clock.advance(1);
+    await waitFor(() => calls.length === 1, "9am command");
+    assert.deepEqual(calls, ["continue with the tests"]);
+    clock.advance(3 * HOUR - 1);
+    assert.equal(host.faux.state.callCount, 0);
+
+    // Cross noon inside an actual model call, including a full busy retry.
+    let duringRun: string[] | undefined;
+    const asked: string[] = [];
+    host.faux.setResponses([async ({ messages }) => {
+      asked.push(userText(messages.at(-1)));
+      clock.advance(1_001);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      duringRun = [...calls];
+      return fauxAssistantMessage("done");
+    }]);
+    await host.session.prompt("keep busy");
+    assert.deepEqual(duringRun, ["continue with the tests"]);
+    await host.session.waitForIdle();
+    await waitFor(() => calls.length === 2, "noon command after settling");
+    await host.session.reload();
+    clock.advance(24 * HOUR);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ["continue with the tests", ""]);
+    assert.deepEqual(asked, ["keep busy"]);
+    assert.equal(host.faux.state.callCount, 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("Pi hands back commands missed while closed and reports native command errors without model fallback", async () => {
+  const { host, clock, calls, errors } = await commandHost();
+  try {
+    await host.session.prompt("/at tomorrow 9am /goal-resume denied");
+    clock.advance(20 * HOUR);
+    await waitFor(() => errors.length > 0, "command rejection");
+    assert.deepEqual(errors, ["command: Not authorized by test command"]);
+    await host.session.prompt("/at 12pm today /goal-resume missed");
+    const resumed = await host.replaceSession("resume", () => clock.advance(4 * HOUR));
+    const ui = recordingUi();
+    await resumed.bindExtensions({ mode: "tui", uiContext: ui.context });
+    assert.match(ui.messages.at(-1)!, /Missed 1 scheduled prompt/);
+    assert.equal(ui.editorText, "/goal-resume missed");
+    await resumed.reload();
+    clock.advance(24 * HOUR);
+    assert.deepEqual(calls, ["denied"]);
+    assert.equal(host.faux.state.callCount, 0);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("calendar schedules dispatch nested /at and expand a real local skill", async () => {
+  const { host, clock, ui } = await startHost({ skills: { "system-health": "Summarize the test machine." } });
+  const asked = recordPrompts(host, 2);
+  try {
+    await host.session.prompt("/at Friday noon /skill:system-health");
+    await host.session.prompt("/at tomorrow noon /at 30m check the build");
+    clock.advance(23 * HOUR);
+    await waitFor(() => ui.messages.includes("Scheduled #3 for 12:30pm (in 30m): check the build"), "nested /at");
+    assert.equal(host.faux.state.callCount, 0);
+    clock.advance(HOUR / 2);
+    await waitFor(() => asked.length === 1, "nested prompt");
+    await host.session.waitForIdle();
+    assert.deepEqual(asked, ["check the build"]);
+    clock.advance(23.5 * HOUR);
+    await waitFor(() => asked.length === 2, "expanded skill");
+    await host.session.waitForIdle();
+    assert.match(asked[1]!, /^<skill name="system-health" .*Summarize the test machine\.\n<\/skill>$/s);
+    assert.equal(host.faux.state.callCount, 2);
   } finally {
     host.cleanup();
   }

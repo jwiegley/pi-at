@@ -312,3 +312,21 @@ Review of 9d6227f..83ece96 found: (1) /fork and /clone restored copied snapshots
 ]
 #+end_src
 
+* DONE [#C] Schedule prompts on local calendar days, ISO dates and weekdays
+:PROPERTIES:
+:OBR_SCHEMA_VERSION: 17
+:ID:       at-ve1
+:LABELS:   []
+:ISSUE_TYPE: feature
+:CREATED:  [2026-12-16 Wed 12:56]
+:MODIFIED: [2026-12-16 Wed 13:01]
+:CREATED_BY: johnw
+:FINISHED: [2026-12-16 Wed 13:01]
+:CLOSE_REASON: Extended /at clocks with local days, ISO dates and weekdays without changing delivery or v1 records. npm run check passed (63 tests); offline managed Pi 1.10.0 and pi-goal-x 0.36.4 resumed a disposable goal at noon tomorrow.
+:SOURCE_REPO: pi-at
+:SOURCE_REPO_PATH: /Users/johnw/src/sys/pi-at
+:ORIGINAL_SIZE: 0
+:END:
+
+Extend /at parsing and help, preserve prompt and dispatch semantics, verify via fake clock and offline Pi integration.
+
